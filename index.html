@@ -2041,57 +2041,189 @@ Home.timeline.push(k => Edu.todayLogs(k).map(l => ({ ts: l.ts, icon: '🎵', col
 Home.extraStats.push(k => { const logs = Edu.todayLogs(k); return H.stat('🎵 早教', logs.length, '次', logs.length ? [...new Set(logs.map(l => Edu.kinds[l.kind]))].join('·') : '今天还没有早教打卡'); });
 </script>
 <script>
-/* ==================== S15：音频引擎（八音盒旋律合成 / 白噪音生成 / 定时关闭 / 迷你播放器） ==================== */
+/* ==================== S15：音频引擎（八音盒旋律 / 白噪音 → 离线合成为无缝循环音频，用 <audio> 播放：熄屏、锁屏也不中断） ==================== */
+/* 旧做法是 Web Audio 实时合成 + 定时器每 0.3 秒排下一批音符；熄屏后浏览器会冻结定时器/挂起音频，旋律就停了。
+   现在先用 OfflineAudioContext 把一整个循环周期渲染好，转成 WAV 交给 <audio loop> 播放 —— 系统把它当作普通媒体，熄屏照常循环。 */
 const Sound = {
-  ctx: null, master: null, send: null, cur: null, nodes: [], timers: [], stopAt: 0, bufs: {},
+  ctx: null, rc: null, per: 60, end: 0, cur: null, nodes: [], stopAt: 0, bufs: {}, el: null, seq: 0, cache: new Map(), fadeT: 0, volT: 0, volOK: true,
+  SR: 32000,
   vol: DB.ui.vol == null ? 0.7 : DB.ui.vol,
+  /* 实时 AudioContext：英语发音、吸奶提醒等短音效使用 */
   ensure() {
     if (!Sound.ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) { UI.toast('当前浏览器不支持音频合成'); return false; }
-      const c = Sound.ctx = new AC();
-      const comp = c.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 3; comp.connect(c.destination);
-      Sound.master = c.createGain(); Sound.master.gain.value = Sound.vol; Sound.master.connect(comp);
-      const rev = c.createConvolver(), wet = c.createGain();
-      rev.buffer = Sound.impulse(2.4, 2.8); wet.gain.value = 0.3;
-      Sound.send = c.createGain(); Sound.send.connect(rev); rev.connect(wet); wet.connect(Sound.master);
+      Sound.ctx = new AC();
     }
     if (Sound.ctx.state === 'suspended') Sound.ctx.resume();
     return true;
   },
-  impulse(sec, decay) {
-    const c = Sound.ctx, len = Math.floor(c.sampleRate * sec), b = c.createBuffer(2, len, c.sampleRate);
-    for (let ch = 0; ch < 2; ch++) { const d = b.getChannelData(ch); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay); }
-    return b;
+  /* 音乐播放器：全程复用同一个 <audio>，第一次在点击事件里“解锁”，之后切歌、锁屏续播都不用再点 */
+  media() {
+    if (Sound.el) return Sound.el;
+    const el = Sound.el = new Audio();
+    el.loop = true; el.preload = 'auto'; el.setAttribute('playsinline', ''); el.setAttribute('webkit-playsinline', '');
+    const probe = new Audio(); probe.volume = 0.5; Sound.volOK = Math.abs(probe.volume - 0.5) < 0.01;   /* iPhone 不允许网页改音量 → 把音量直接合成进音频 */
+    const sync = () => { Sound.session(); Player.render(); };
+    el.addEventListener('play', sync); el.addEventListener('pause', sync);
+    el.addEventListener('timeupdate', () => Sound.check(Date.now()));   /* 熄屏时定时器可能被冻结，用播放进度事件兜底检查定时关闭 */
+    return el;
   },
-  setVol(v) { Sound.vol = clamp(v, 0, 1); DB.ui.vol = Sound.vol; save(); if (Sound.master) Sound.master.gain.setTargetAtTime(Sound.vol, Sound.ctx.currentTime, 0.05); },
-  play(track, minutes) {
-    if (!Sound.ensure()) return;
+  silent() { return Sound.silentUrl || (Sound.silentUrl = URL.createObjectURL(Sound.wav({ l: new Float32Array(8000), r: new Float32Array(8000), sr: 32000 }, 0))); },
+  level(now) { const r = Sound.stopAt ? (Sound.stopAt - (now || Date.now())) / 30000 : 1; return Sound.vol * clamp(r, 0, 1); },   /* 定时结束前 30 秒渐弱 */
+  setVol(v) {
+    Sound.vol = clamp(v, 0, 1); DB.ui.vol = Sound.vol; save();
+    const cur = Sound.cur; if (!cur || !cur.ready) return;
+    if (Sound.volOK) { clearInterval(Sound.fadeT); Sound.el.volume = Sound.level(); return; }
+    clearTimeout(Sound.volT); Sound.volT = setTimeout(Sound.rebake, 350);
+  },
+  fadeTo(target, ms, done) {
+    const el = Sound.el; clearInterval(Sound.fadeT);
+    if (!Sound.volOK || !el) { if (done) done(); return; }
+    const from = el.volume, t0 = Date.now();
+    Sound.fadeT = setInterval(() => {
+      const k = Math.min(1, (Date.now() - t0) / ms); el.volume = clamp(from + (target - from) * k, 0, 1);
+      if (k >= 1) { clearInterval(Sound.fadeT); if (done) done(); }
+    }, 50);
+  },
+  async play(track, minutes) {
+    const el = Sound.media();
     Sound.stop(true);
-    const c = Sound.ctx, out = c.createGain();
-    out.gain.setValueAtTime(0.0001, c.currentTime); out.gain.exponentialRampToValueAtTime(1, c.currentTime + 1.5);
-    out.connect(Sound.master); out.connect(Sound.send);
-    Sound.cur = { track, out };
-    const m = minutes != null ? minutes : (DB.ui.sleepTimer == null ? 30 : DB.ui.sleepTimer);
-    Sound.stopAt = m ? Date.now() + m * 60000 : 0;
-    try { track.kind === 'noise' ? track.build(out) : Sound.melody(track, out); }
-    catch (e) { console.error(e); UI.toast('播放失败：' + esc(e.message)); }
+    const my = ++Sound.seq;
+    el.src = Sound.silent(); el.volume = 0;
+    const unlock = el.play(); if (unlock && unlock.catch) unlock.catch(() => {});   /* 必须在点击事件里同步调用 */
+    Sound.cur = { track, ready: false, mins: minutes != null ? minutes : (DB.ui.sleepTimer == null ? 30 : DB.ui.sleepTimer) };
     Player.render(); App.refresh();
+    let item;
+    try { item = await Sound.prepare(track); if (unlock && unlock.then) await unlock.then(() => {}, () => {}); }
+    catch (e) { console.error(e); if (my === Sound.seq) { Sound.stop(true); UI.toast('播放失败：' + esc(e.message || String(e))); } return; }
+    if (my !== Sound.seq) return;
+    const cur = Sound.cur; cur.ready = true;
+    Sound.stopAt = cur.mins ? Date.now() + cur.mins * 60000 : 0;
+    el.src = item.url; el.volume = Sound.volOK ? 0 : 1;
+    try { await el.play(); } catch (e) { console.warn(e); if (my === Sound.seq) UI.toast('点下方 ▶ 开始播放'); }
+    if (my !== Sound.seq) return;
+    Sound.fadeTo(Sound.level(), 1500);
+    Sound.session(); Player.render(); App.refresh();
   },
   stop(quick) {
-    const cur = Sound.cur; if (!cur) return;
-    Sound.timers.forEach(t => clearInterval(t)); Sound.timers = [];
-    const c = Sound.ctx, t = c.currentTime, nodes = Sound.nodes; Sound.nodes = [];
-    try { cur.out.gain.cancelScheduledValues(t); cur.out.gain.setValueAtTime(Math.max(cur.out.gain.value, 0.0001), t); cur.out.gain.linearRampToValueAtTime(0, t + (quick ? 0.06 : 1.2)); } catch (e) {}
-    setTimeout(() => { nodes.forEach(n => { try { if (n.stop) n.stop(); } catch (e) {} try { n.disconnect(); } catch (e) {} }); try { cur.out.disconnect(); } catch (e) {} }, quick ? 120 : 1300);
+    Sound.seq++; clearInterval(Sound.fadeT); clearTimeout(Sound.volT);
+    if (!Sound.cur) return;
     Sound.cur = null; Sound.stopAt = 0;
+    const el = Sound.el;
+    if (el) {
+      const end = () => { if (Sound.cur) return; el.pause(); el.removeAttribute('src'); try { el.load(); } catch (e) {} };
+      if (!quick && Sound.volOK && !el.paused) Sound.fadeTo(0, 1200, end); else end();
+    }
+    const ms = navigator.mediaSession;
+    if (ms) { try { ms.playbackState = 'none'; ms.metadata = null; } catch (e) {} }
     Player.render(); App.refresh();
   },
   toggle() {
-    if (!Sound.cur || !Sound.ctx) return;
-    if (Sound.ctx.state === 'running') Sound.ctx.suspend().then(() => Player.render());
-    else Sound.ctx.resume().then(() => Player.render());
+    const el = Sound.el; if (!Sound.cur || !Sound.cur.ready || !el) return;
+    if (el.paused) { const p = el.play(); if (p && p.catch) p.catch(() => {}); } else el.pause();
   },
+  retime(m) {
+    const cur = Sound.cur; if (!cur) return;
+    cur.mins = m;
+    if (cur.ready) { Sound.stopAt = m ? Date.now() + m * 60000 : 0; if (Sound.volOK) { clearInterval(Sound.fadeT); Sound.el.volume = Sound.level(); } }
+    Player.render();
+  },
+  check(now) {
+    const cur = Sound.cur; if (!cur || !cur.ready || !Sound.stopAt) return;
+    const remain = Sound.stopAt - now;
+    if (remain <= 0) { Sound.stop(); UI.toast('🌙 定时结束，已停止播放'); }
+    else if (remain < 30000 && Sound.volOK) { clearInterval(Sound.fadeT); Sound.el.volume = Sound.level(now); }
+  },
+  /* 锁屏 / 通知栏的播放控制 */
+  session() {
+    const ms = navigator.mediaSession, cur = Sound.cur; if (!ms || !cur || !cur.ready) return;
+    if (!Sound.sessOK) {
+      Sound.sessOK = true;
+      [['play', () => { if (Sound.el && Sound.el.paused) Sound.toggle(); }], ['pause', () => { if (Sound.el && !Sound.el.paused) Sound.toggle(); }], ['stop', () => Sound.stop(true)]]
+        .forEach(([a, fn]) => { try { ms.setActionHandler(a, fn); } catch (e) {} });
+    }
+    try {
+      if (cur.meta !== cur.track.id && window.MediaMetadata) {
+        cur.meta = cur.track.id;
+        ms.metadata = new MediaMetadata({ title: cur.track.name, artist: '柚子带娃工作台 · 睡前音乐', artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
+      }
+      ms.playbackState = Sound.el.paused ? 'paused' : 'playing';
+    } catch (e) {}
+  },
+  /* ---- 渲染缓存：最近 2 首 ---- */
+  async prepare(track) {
+    const gain = Sound.volOK ? 1 : Sound.vol;
+    let it = Sound.cache.get(track.id);
+    if (it) Sound.cache.delete(track.id);
+    else {
+      it = { pcm: await Sound.render(track) };
+      while (Sound.cache.size >= 2) { const [k, old] = Sound.cache.entries().next().value; if (old.url) URL.revokeObjectURL(old.url); Sound.cache.delete(k); }
+    }
+    Sound.cache.set(track.id, it);
+    if (!it.url || it.gain !== gain) {
+      if (it.url) URL.revokeObjectURL(it.url);
+      it.gain = gain; it.url = URL.createObjectURL(Sound.wav(it.pcm, gain));
+    }
+    if (Sound.volOK) it.pcm = null;   /* 能直接调音量的浏览器不需要再重新编码，释放内存 */
+    return it;
+  },
+  /* iPhone：音量改变后按新音量重新编码，并从原位置接着播 */
+  rebake() {
+    const cur = Sound.cur, el = Sound.el; if (!cur || !cur.ready || Sound.volOK || !el) return;
+    const it = Sound.cache.get(cur.track.id); if (!it || !it.pcm || it.gain === Sound.vol) return;
+    const old = it.url, t = el.currentTime, paused = el.paused;
+    it.gain = Sound.vol; it.url = URL.createObjectURL(Sound.wav(it.pcm, it.gain));
+    el.addEventListener('loadedmetadata', () => { try { el.currentTime = t; } catch (e) {} }, { once: true });
+    el.src = it.url;
+    if (!paused) { const p = el.play(); if (p && p.catch) p.catch(() => {}); }
+    setTimeout(() => URL.revokeObjectURL(old), 3000);
+  },
+  /* 离线渲染：先跑 W 秒“预热”（让余音、混响、滤波器进入稳态），再截取一个完整周期 L —— 首尾相接无缝 */
+  async render(track) {
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!OAC) throw new Error('当前浏览器不支持音频合成');
+    const noise = track.kind === 'noise', L = noise ? 60 : Sound.cycle(track), W = noise ? 5 : 7, sr = Sound.SR;
+    const c = new OAC(2, Math.ceil((W + L) * sr) + 1, sr);
+    Sound.rc = c; Sound.per = L; Sound.end = W + L;
+    try {
+      const comp = c.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 3; comp.connect(c.destination);
+      const out = c.createGain(); out.connect(comp);
+      const rev = c.createConvolver(), wet = c.createGain();
+      rev.buffer = Sound.impulse(2.4, 2.8); wet.gain.value = 0.3;
+      out.connect(rev); rev.connect(wet); wet.connect(comp);
+      noise ? track.build(out) : Sound.melody(track, out);
+    } finally { Sound.rc = null; Sound.nodes = []; }
+    const buf = await new Promise((res, rej) => { c.oncomplete = e => res(e.renderedBuffer); const p = c.startRendering(); if (p && p.then) p.then(res, rej); });
+    /* 截取 [W, W+L) 这一整个周期，再旋转到“从旋律第一拍开始”（下一个周期起点 ⌈W/L⌉·L） */
+    const a = Math.round(W * sr), n = Math.round(L * sr), rot = noise ? 0 : Math.round((Math.ceil(W / L) * L - W) * sr) % n;
+    const ch = k => { const d = buf.getChannelData(Math.min(k, buf.numberOfChannels - 1)), o = new Float32Array(n); o.set(d.subarray(a + rot, a + n)); o.set(d.subarray(a, a + rot), n - rot); return o; };
+    const l = ch(0), r = ch(1);
+    let peak = 0; for (let i = 0; i < n; i++) peak = Math.max(peak, Math.abs(l[i]), Math.abs(r[i]));
+    if (peak > 0.98) { const k = 0.98 / peak; for (let i = 0; i < n; i++) { l[i] *= k; r[i] *= k; } }   /* 防止削波破音 */
+    return { l, r, sr };
+  },
+  wav(pcm, gain) {
+    const n = pcm.l.length, ab = new ArrayBuffer(44 + n * 4), v = new DataView(ab), s16 = new Int16Array(ab, 44);
+    const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 4, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 2, true); v.setUint32(24, pcm.sr, true);
+    v.setUint32(28, pcm.sr * 4, true); v.setUint16(32, 4, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 4, true);
+    const L = pcm.l, R = pcm.r;
+    for (let i = 0, j = 0; i < n; i++) {
+      let a = L[i] * gain, b = R[i] * gain;
+      a = a < -1 ? -1 : a > 1 ? 1 : a; b = b < -1 ? -1 : b > 1 ? 1 : b;
+      s16[j++] = a * 32767; s16[j++] = b * 32767;
+    }
+    return new Blob([ab], { type: 'audio/wav' });
+  },
+  impulse(sec, decay) {
+    const c = Sound.rc, len = Math.floor(c.sampleRate * sec), b = c.createBuffer(2, len, c.sampleRate);
+    for (let ch = 0; ch < 2; ch++) { const d = b.getChannelData(ch); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay); }
+    return b;
+  },
+  /* 周期内整数个循环，保证首尾相接 */
+  q(f) { const L = Sound.per; return Math.max(1, Math.round(f * L)) / L; },
   /* ---- 八音盒旋律 ---- */
   freq(n) {
     const m = /^([A-G])([#b]?)(\d)$/.exec(n); if (!m) return 0;
@@ -2099,8 +2231,9 @@ const Sound = {
     return 440 * Math.pow(2, ((+m[3] + 1) * 12 + semi - 69) / 12);
   },
   parse(str, oct = 0) { return str.trim().split(/\s+/).filter(Boolean).map(tok => { const [n, b] = tok.split(':'); return { f: n === 'R' ? 0 : Sound.freq(n) * Math.pow(2, oct), b: parseFloat(b || '1') }; }); },
+  cycle(tr) { const beats = Math.max(...tr.voices.map(v => sum(Sound.parse(v.n), n => n.b))); return (beats + (tr.gap == null ? 2 : tr.gap)) * 60 / tr.bpm; },
   pluck(f, t, dur, g, out) {
-    const c = Sound.ctx, len = Math.min(3.2, Math.max(0.8, dur * 2.2));
+    const c = Sound.rc, len = Math.min(3.2, Math.max(0.8, dur * 2.2));
     const o1 = c.createOscillator(), o2 = c.createOscillator(), e1 = c.createGain(), e2 = c.createGain();
     o1.type = 'sine'; o1.frequency.value = f;
     o2.type = 'triangle'; o2.frequency.value = f * 2.005;
@@ -2109,21 +2242,21 @@ const Sound = {
     o1.connect(e1); o2.connect(e2); e1.connect(out); e2.connect(out);
     o1.start(t); o2.start(t); o1.stop(t + len + 0.05); o2.stop(t + len * 0.3 + 0.05);
   },
+  /* 每个声部每 L 秒从头开始一遍（与原来的“补齐到同一长度 + 间隔”节奏一致） */
   melody(tr, out) {
-    const c = Sound.ctx, spb = 60 / tr.bpm;
-    const voices = tr.voices.map((v, i) => ({ notes: Sound.parse(v.n, v.o || 0), g: v.g == null ? (i ? 0.4 : 1) : v.g, i: 0, t: c.currentTime + 0.25 }));
-    const loop = Math.max(...voices.map(v => sum(v.notes, n => n.b)));
-    voices.forEach(v => { const len = sum(v.notes, n => n.b); v.notes.push({ f: 0, b: loop - len + (tr.gap == null ? 2 : tr.gap) }); });
-    const pump = () => {
-      const horizon = c.currentTime + 2.5;
-      voices.forEach(v => { let guard = 0; while (v.t < horizon && guard++ < 200) { const n = v.notes[v.i]; if (n.f) Sound.pluck(n.f, v.t, n.b * spb, v.g, out); v.t += n.b * spb; v.i = (v.i + 1) % v.notes.length; } });
-    };
-    pump(); Sound.timers.push(setInterval(pump, 300));
+    const spb = 60 / tr.bpm, L = Sound.per, end = Sound.end;
+    tr.voices.forEach((v, i) => {
+      const notes = Sound.parse(v.n, v.o || 0), g = v.g == null ? (i ? 0.4 : 1) : v.g;
+      for (let k = 0; k * L < end; k++) {
+        let t = k * L + 0.05;
+        for (const n of notes) { if (t >= end) break; if (n.f) Sound.pluck(n.f, t, n.b * spb, g, out); t += n.b * spb; }
+      }
+    });
   },
-  /* ---- 噪音 ---- */
+  /* ---- 噪音（6 秒无缝噪声缓冲，60 秒周期内整数遍） ---- */
   buf(type) {
     if (Sound.bufs[type]) return Sound.bufs[type];
-    const c = Sound.ctx, sr = c.sampleRate, len = sr * 6, fade = Math.floor(sr * 0.3), tmp = new Float32Array(len + fade);
+    const c = Sound.rc, sr = c.sampleRate, len = sr * 6, fade = Math.floor(sr * 0.3), tmp = new Float32Array(len + fade);
     let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, last = 0;
     for (let i = 0; i < len + fade; i++) {
       const w = Math.random() * 2 - 1;
@@ -2136,16 +2269,15 @@ const Sound = {
     return (Sound.bufs[type] = b);
   },
   keep(...ns) { Sound.nodes.push(...ns); return ns[ns.length - 1]; },
-  src(type) { const s = Sound.ctx.createBufferSource(); s.buffer = Sound.buf(type); s.loop = true; s.start(); return Sound.keep(s); },
-  filt(type, freq, q = 0.7) { const f = Sound.ctx.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.Q.value = q; return Sound.keep(f); },
-  gain(v) { const g = Sound.ctx.createGain(); g.gain.value = v; return Sound.keep(g); },
+  src(type) { const s = Sound.rc.createBufferSource(); s.buffer = Sound.buf(type); s.loop = true; s.start(0); return Sound.keep(s); },
+  filt(type, freq, q = 0.7) { const f = Sound.rc.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.Q.value = q; return Sound.keep(f); },
+  gain(v) { const g = Sound.rc.createGain(); g.gain.value = v; return Sound.keep(g); },
   chain(...ns) { for (let i = 0; i < ns.length - 1; i++) ns[i].connect(ns[i + 1]); return ns[ns.length - 1]; },
-  lfo(freq, depth, param) { const o = Sound.ctx.createOscillator(), g = Sound.ctx.createGain(); o.frequency.value = freq; g.gain.value = depth; o.connect(g); g.connect(param); o.start(); Sound.keep(o, g); },
-  /* 周期性包络：每 period 秒调用 fn(t) 预排 */
+  lfo(freq, depth, param) { const o = Sound.rc.createOscillator(), g = Sound.rc.createGain(); o.frequency.value = Sound.q(freq); g.gain.value = depth; o.connect(g); g.connect(param); o.start(0); Sound.keep(o, g); },
+  /* 周期性包络：周期取整到 L 内整数次，整段预排 */
   every(period, fn) {
-    const c = Sound.ctx; let next = c.currentTime + 0.1;
-    const pump = () => { while (next < c.currentTime + 2.5) { fn(next); next += period; } };
-    pump(); Sound.timers.push(setInterval(pump, 400));
+    const L = Sound.per, p = L / Math.max(1, Math.round(L / period));
+    for (let k = 0, t = 0.1; t < Sound.end; t = 0.1 + ++k * p) fn(t);
   }
 };
 
@@ -2160,10 +2292,10 @@ const NOISE_BUILD = {
     Sound.chain(Sound.src('white'), Sound.filt('bandpass', 3200, 0.6), d, out);
   },
   ocean(out) {
-    const f = Sound.filt('lowpass', 650), g = Sound.gain(0.55), c = Sound.ctx;
+    const f = Sound.filt('lowpass', 650), g = Sound.gain(0.55), c = Sound.rc;
     const o = c.createOscillator(), d1 = c.createGain(), d2 = c.createGain();
-    o.frequency.value = 0.085; d1.gain.value = 420; d2.gain.value = 0.45;
-    o.connect(d1); o.connect(d2); d1.connect(f.frequency); d2.connect(g.gain); o.start(); Sound.keep(o, d1, d2);
+    o.frequency.value = Sound.q(0.085); d1.gain.value = 420; d2.gain.value = 0.45;
+    o.connect(d1); o.connect(d2); d1.connect(f.frequency); d2.connect(g.gain); o.start(0); Sound.keep(o, d1, d2);
     Sound.chain(Sound.src('brown'), f, g, out);
   },
   stream(out) {
@@ -2174,13 +2306,13 @@ const NOISE_BUILD = {
   fan(out) {
     Sound.chain(Sound.src('brown'), Sound.filt('lowpass', 750), Sound.gain(0.9), out);
     Sound.chain(Sound.src('pink'), Sound.filt('bandpass', 1200, 0.4), Sound.gain(0.12), out);
-    const o = Sound.ctx.createOscillator(); o.frequency.value = 110; Sound.keep(o); o.start();
+    const o = Sound.rc.createOscillator(); o.frequency.value = 110; Sound.keep(o); o.start(0);
     const og = Sound.gain(0.012); Sound.lfo(4, 0.004, og.gain); Sound.chain(o, og, out);
   },
   womb(out) {
     Sound.chain(Sound.src('brown'), Sound.filt('lowpass', 380), Sound.gain(1.1), out);
     const lp = Sound.filt('lowpass', 160); lp.connect(out);
-    const thump = (t, f, peak, len) => { const c = Sound.ctx, o = c.createOscillator(), e = c.createGain(); o.frequency.value = f; e.gain.setValueAtTime(0.0001, t); e.gain.exponentialRampToValueAtTime(peak, t + 0.03); e.gain.exponentialRampToValueAtTime(0.0001, t + len); o.connect(e); e.connect(lp); o.start(t); o.stop(t + len + 0.05); };
+    const thump = (t, f, peak, len) => { const c = Sound.rc, o = c.createOscillator(), e = c.createGain(); o.frequency.value = f; e.gain.setValueAtTime(0.0001, t); e.gain.exponentialRampToValueAtTime(peak, t + 0.03); e.gain.exponentialRampToValueAtTime(0.0001, t + len); o.connect(e); e.connect(lp); o.start(t); o.stop(t + len + 0.05); };
     Sound.every(60 / 72, t => { thump(t, 58, 0.9, 0.2); thump(t + 0.3, 50, 0.55, 0.16); });
   },
   shush(out) {
@@ -2191,7 +2323,7 @@ const NOISE_BUILD = {
   dryer(out) {
     Sound.chain(Sound.src('white'), Sound.filt('bandpass', 1400, 0.35), Sound.gain(0.25), out);
     Sound.chain(Sound.src('brown'), Sound.gain(0.45), out);
-    const o = Sound.ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = 190; o.start(); Sound.keep(o);
+    const o = Sound.rc.createOscillator(); o.type = 'sawtooth'; o.frequency.value = 190; o.start(0); Sound.keep(o);
     Sound.chain(o, Sound.filt('lowpass', 500), Sound.gain(0.02), out);
   }
 };
@@ -2200,24 +2332,20 @@ const Player = {
   render() {
     const el = $('#player'), cur = Sound.cur;
     if (!cur) { el.hidden = true; el.innerHTML = ''; return; }
-    const running = Sound.ctx && Sound.ctx.state === 'running';
+    const running = cur.ready && Sound.el && !Sound.el.paused;
+    const sub = !cur.ready ? '⏳ 正在准备音频…' : Sound.stopAt ? `⏲ <span data-until="${Sound.stopAt}">${D.clock((Sound.stopAt - Date.now()) / 1000)}</span> 后停止` : '🔁 循环播放 · 可熄屏';
     el.hidden = false;
-    el.innerHTML = `<span style="font-size:18px">${cur.track.icon}</span><div class="pl-t">${esc(cur.track.name)}<small>${Sound.stopAt ? `⏲ <span data-until="${Sound.stopAt}">${D.clock((Sound.stopAt - Date.now()) / 1000)}</span> 后停止` : '循环播放'}</small></div><button type="button" data-act="plToggle">${running ? '⏸' : '▶'}</button><button type="button" data-act="plTimer">⏲</button><button type="button" data-act="plStop">✕</button>`;
+    el.innerHTML = `<span style="font-size:18px">${cur.track.icon}</span><div class="pl-t">${esc(cur.track.name)}<small>${sub}</small></div><button type="button" data-act="plToggle">${running ? '⏸' : '▶'}</button><button type="button" data-act="plTimer">⏲</button><button type="button" data-act="plStop">✕</button>`;
   },
   timerMenu() {
-    const set = m => { DB.ui.sleepTimer = m; save(); if (Sound.cur) { Sound.stopAt = m ? Date.now() + m * 60000 : 0; Player.render(); } App.refresh(); UI.toast(m ? `⏲ ${m} 分钟后自动停止` : '已设为循环播放'); };
+    const set = m => { DB.ui.sleepTimer = m; save(); Sound.retime(m); App.refresh(); UI.toast(m ? `⏲ ${m} 分钟后自动停止` : '已设为循环播放'); };
     UI.menu('⏲ 定时关闭', [15, 30, 45, 60, 90].map(m => ({ icon: '🌙', text: `${m} 分钟`, act: () => set(m) })).concat([{ icon: '🔁', text: '不定时（循环播放）', act: () => set(0) }]));
   }
 };
 Act.plToggle = () => Sound.toggle();
 Act.plStop = () => Sound.stop();
 Act.plTimer = () => Player.timerMenu();
-Tick.hooks.push(now => {
-  const cur = Sound.cur; if (!cur || !Sound.stopAt || !Sound.ctx) return;
-  const remain = (Sound.stopAt - now) / 1000;
-  if (remain <= 0) { Sound.stop(); UI.toast('🌙 定时结束，已停止播放'); }
-  else if (remain < 30) cur.out.gain.setTargetAtTime(Math.max(0.001, remain / 30), Sound.ctx.currentTime, 0.5);
-});
+Tick.hooks.push(now => Sound.check(now));
 </script>
 <style>
 /* ---- S16 睡前音乐 ---- */
@@ -2282,14 +2410,14 @@ const MusicUI = {
       + `<div class="row mt8 mb8"><span>🔈</span><input type="range" min="0" max="100" value="${Math.round(Sound.vol * 100)}" data-input="musicVol" class="grow" aria-label="音量"><span>🔊</span></div>`
       + `<div class="vx-g">🎼 摇篮曲 · 八音盒<span>${MELODY.length} 首</span></div><div class="list">${MELODY.map(MusicUI.row).join('')}</div>`
       + `<div class="vx-g">🌊 白噪音<span>${NOISES.length} 种</span></div><div class="list">${NOISES.map(MusicUI.row).join('')}</div>`
-      + '<div class="tip">所有声音都由浏览器实时合成，无需联网。建议音量调低、手机远离宝宝头部；部分手机锁屏后可能暂停播放。</div>';
+      + '<div class="tip">所有声音都在手机本地合成，无需联网。开始播放后可以熄屏、锁屏，会一直循环，直到定时结束或手动停止（锁屏界面 / 通知栏也能暂停）。建议音量调低、手机远离宝宝头部。</div>';
   }
 };
 Edu.panel(30, { key: 'edu_music', icon: '🌙', title: '睡前音乐', sub: () => `${TRACKS.length} 首 · 摇篮曲 ${MELODY.length} + 白噪音 ${NOISES.length}${Sound.cur ? ' · 播放中：' + Sound.cur.track.name : ''}`, body: MusicUI.body });
 Act.musicPlay = el => { const t = TRACKS.find(x => x.id === el.dataset.id); if (!t) return; if (Sound.cur && Sound.cur.track.id === t.id) Sound.stop(); else Sound.play(t); };
 Act.musicTimer = el => {
   const m = +el.dataset.v; DB.ui.sleepTimer = m; save();
-  if (Sound.cur) { Sound.stopAt = m ? Date.now() + m * 60000 : 0; Player.render(); }
+  Sound.retime(m);
   App.refresh(); UI.toast(m ? `⏲ 播放 ${m} 分钟后自动停止` : '已设为不定时循环播放');
 };
 Act.musicVol = el => Sound.setVol(el.value / 100);

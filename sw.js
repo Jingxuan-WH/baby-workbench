@@ -1,5 +1,5 @@
 /* 柚子带娃工作台 · 离线缓存：打开过一次后，断网也能从桌面图标打开 */
-const CACHE = 'bbws-v1';
+const CACHE = 'bbws-v2';
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-maskable-512.png', './apple-touch-icon.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
